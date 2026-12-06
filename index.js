@@ -33,7 +33,7 @@
  */
 
 import {
-  accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync,
 } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -364,7 +364,7 @@ class NyaTermMcpClient {
       this.#request('initialize', {
         protocolVersion: '2026-07-28',
         capabilities: {},
-        clientInfo: { name: 'nyaterm-bridge', version: '0.4.0' },
+        clientInfo: { name: 'nyaterm-bridge', version: '0.5.0' },
       }).then((result) => {
         this.#server = result?.serverInfo
         // The initialized notification is fire-and-forget by protocol design.
@@ -968,12 +968,27 @@ function normalizeConfig(raw) {
     // visible tab and is eligible for recording. Operators keep an escape hatch
     // for unattended work by leaving this true (the default).
     allowUnrecordedJobs: bool(source.allowUnrecordedJobs, true),
+    // Uploads are enabled by default, but their local source must stay inside
+    // the calling session's workspace. Set true only when the operator accepts
+    // that the model may read any local file the user can read and upload it to
+    // an allowlisted remote host.
+    allowUploadOutsideWorkspace: bool(source.allowUploadOutsideWorkspace, false),
     allowOtherTools: bool(source.allowOtherTools, true),
     defaultObserveOnly: bool(source.defaultObserveOnly, false),
     observeTools: Array.isArray(source.observeTools) ? source.observeTools.filter((n) => typeof n === 'string') : [],
     workspaces: source.workspaces !== null && typeof source.workspaces === 'object' ? source.workspaces : {},
   }
 }
+
+/** Bridge tools this plugin maps onto its gated nt_* surface. */
+const BRIDGE_TOOLS_EXPOSED = new Set([
+  'get_environment', 'connection_list', 'session_open', 'session_get',
+  'terminal_execute', 'terminal_start', 'terminal_poll', 'terminal_stop', 'terminal_recent_output',
+  'sftp_home', 'sftp_list', 'sftp_stat', 'sftp_read_text', 'sftp_write_text',
+  'sftp_upload', 'sftp_transfer_status', 'sftp_transfer_cancel',
+  'sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_chmod',
+  'tool_output_read',
+])
 
 /** Read-only global tools that an observe-only workspace may still call. */
 const OBSERVE_READ_ONLY = new Set([
@@ -1240,7 +1255,8 @@ export function apply(ctx, rawConfig) {
    */
   const WRITE_OPERATIONS = new Set([
     'terminal_execute', 'terminal_start', 'terminal_stop',
-    'sftp_write', 'sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_chmod',
+    'sftp_write', 'sftp_upload', 'sftp_transfer_cancel',
+    'sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_chmod',
   ])
   const operationWeight = (operation) => (WRITE_OPERATIONS.has(operation) ? 'write' : 'observe')
 
@@ -1344,6 +1360,7 @@ export function apply(ctx, rawConfig) {
 
   const jobState = new Map()
   const outputState = new Map()
+  const transferState = new Map()
 
   /** Remember a job this plugin started, and whose allowlisted target it runs on. */
   const rememberJob = (jobId, record) => {
@@ -1357,6 +1374,13 @@ export function apply(ctx, rawConfig) {
     if (typeof outputId !== 'string' || outputId.length === 0) return
     outputState.set(outputId, record)
     if (outputState.size > OWNED_ID_LIMIT) outputState.delete(outputState.keys().next().value)
+  }
+
+  /** Remember an upload this plugin started, and whose allowlisted target it uses. */
+  const rememberTransfer = (jobId, record) => {
+    if (typeof jobId !== 'string' || jobId.length === 0) return
+    transferState.set(jobId, record)
+    if (transferState.size > OWNED_ID_LIMIT) transferState.delete(transferState.keys().next().value)
   }
 
   /**
@@ -1475,6 +1499,22 @@ export function apply(ctx, rawConfig) {
     return record
   }
 
+  /** Re-check the allowlist for an upload this plugin started. */
+  const authorizeTransfer = async (exec, jobId, operation) => {
+    const record = transferState.get(String(jobId))
+    if (!cfg.enforceAllowlist) return record
+    if (record === undefined) {
+      throw new Error(`NyaTerm ${operation} is denied: transfer "${jobId}" was not started by this plugin session, so the connection behind it cannot be checked against the allowlist. Start it with nt_fs_upload (transfer state is not persisted across plugin restarts).`)
+    }
+    const { byId } = await fetchConnections()
+    const connection = record.connectionId === undefined ? undefined : byId.get(String(record.connectionId))
+    if (connection === undefined) {
+      throw new Error(`NyaTerm ${operation} is denied: the connection behind transfer "${jobId}" is no longer in NyaTerm's saved connection list, so the allowlist cannot be verified.`)
+    }
+    await authorize(exec, connection, operation)
+    return transferState.get(String(jobId))
+  }
+
   /**
    * Split SFTP arguments into one NyaTerm target plus the connection it names.
    *
@@ -1505,6 +1545,56 @@ export function apply(ctx, rawConfig) {
       return { targetArgs: { target: { type: 'connection', connectionId: String(connection.id) } }, connection: authorized?.connection ?? connection }
     }
     throw new Error(`Pass sessionId (an open NyaTerm session) or connectionId (a saved connection) for ${operation}: NyaTerm needs one to know which remote host to act on. Call nt_sessions or nt_connections.`)
+  }
+
+  /**
+   * Resolve and validate an upload source on the NyaTerm host.
+   *
+   * `sftp_upload` reads an absolute local path on the machine running NyaTerm,
+   * which is outside this plugin's remote-target allowlist. The default policy
+   * therefore confines the source to the calling session's workspace: resolve
+   * symlinks on both sides and refuse anything that escapes it.
+   * `allowUploadOutsideWorkspace` is the explicit opt-out for an operator who
+   * accepts that the model may read any local file the user can read.
+   */
+  const resolveUploadSource = (exec, localPath) => {
+    if (typeof localPath !== 'string' || localPath.length === 0) {
+      throw new Error('localPath must be a non-empty absolute path on the NyaTerm host.')
+    }
+    if (!path.isAbsolute(localPath)) {
+      throw new Error(`localPath "${localPath}" must be absolute: NyaTerm reads it on the host, not relative to the remote directory.`)
+    }
+    let real
+    try {
+      real = realpathSync(localPath)
+    } catch {
+      throw new Error(`localPath "${localPath}" does not exist on the NyaTerm host.`)
+    }
+    let stat
+    try {
+      stat = statSync(real)
+    } catch {
+      throw new Error(`localPath "${localPath}" is not readable.`)
+    }
+    if (!stat.isFile()) {
+      throw new Error(`localPath "${localPath}" is not a regular file; sftp_upload accepts one regular file only.`)
+    }
+    if (cfg.allowUploadOutsideWorkspace) return { file: real, size: stat.size }
+    const workspace = sessionCwd(exec)
+    if (workspace === undefined) {
+      throw new Error('This session has no working directory, so the plugin cannot prove that localPath stays inside the workspace. Set allowUploadOutsideWorkspace if uploading outside it is intended.')
+    }
+    let root
+    try {
+      root = realpathSync(workspace)
+    } catch {
+      throw new Error(`The workspace directory "${workspace}" is not readable on the NyaTerm host.`)
+    }
+    const relative = path.relative(root, real)
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error(`localPath "${localPath}" is outside the session workspace "${workspace}", so the upload was refused. Set allowUploadOutsideWorkspace only if uploading arbitrary local files is intended.`)
+    }
+    return { file: real, size: stat.size }
   }
 
   // -------------------------------------------------------------------------
@@ -2141,6 +2231,75 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  /** nt_fs_upload — upload one local file to an allowlisted remote host. */
+  register({
+    name: 'nt_fs_upload',
+    description: 'Upload one regular file from the NyaTerm host to a remote filename over SFTP as a background transfer. localPath must be absolute and, by default, must stay inside the calling session\'s workspace (the operator can lift that with allowUploadOutsideWorkspace). remotePath is an absolute remote filename whose parent directory must already exist; an existing file is refused unless overwrite=true. Returns a jobId: poll it with nt_fs_transfer_status, cancel with nt_fs_transfer_cancel. The local file is read by NyaTerm, so upload only when the user asked for this file and destination.',
+    parameters: objectSchema({
+      localPath: { type: 'string', required: true, description: 'Absolute path to a regular file on the machine running NyaTerm. Must be inside the session workspace unless allowUploadOutsideWorkspace is enabled.' },
+      remotePath: { type: 'string', required: true, description: 'Absolute remote filename, including its basename; parent directories must exist.' },
+      overwrite: { type: 'boolean', description: 'Allow replacing an existing remote regular file. Defaults to false.' },
+      idempotencyKey: { type: 'string', description: 'Reuse on retries to retrieve the same transfer without uploading twice.' },
+      sessionId: { type: 'string', description: 'Open NyaTerm session id. Pass this or connectionId.' },
+      connectionId: { type: 'string', description: 'Saved SSH connection id. Pass this or sessionId.' },
+    }),
+    output: textOutput((value) => value),
+    async execute(args, exec) {
+      const { targetArgs, connection } = await resolveFileTarget(exec, args, 'sftp_upload')
+      const source = resolveUploadSource(exec, args.localPath)
+      const { structured } = await callNyaTermStrict('sftp_upload', {
+        localPath: source.file,
+        remotePath: String(args.remotePath),
+        ...(args.overwrite === undefined ? {} : { overwrite: args.overwrite }),
+        ...(args.idempotencyKey === undefined ? {} : { idempotencyKey: args.idempotencyKey }),
+        ...targetArgs,
+      })
+      const jobId = structured?.jobId
+      if (typeof jobId !== 'string' || jobId.length === 0) {
+        throw new Error(`NyaTerm sftp_upload returned no jobId (raw: ${JSON.stringify(structured)?.slice(0, 300) ?? '(none)'}).`)
+      }
+      rememberTransfer(jobId, { connectionId: connection?.id === undefined ? undefined : String(connection.id) })
+      return `Upload started: jobId=${jobId} status=${structured?.status ?? 'queued'} size=${formatBytes(source.size)}.\nPoll with nt_fs_transfer_status jobId=${jobId}; cancel with nt_fs_transfer_cancel. A failed or cancelled upload may leave a partial remote file, so use a staging filename for deployments.`
+    },
+  })
+
+  /** nt_fs_transfer_status — progress of an upload this plugin started. */
+  register({
+    name: 'nt_fs_transfer_status',
+    description: 'Read progress and final status of an upload started by nt_fs_upload. Completed means the transfer finished; bytesTransferred alone is not completion evidence. Read-only.',
+    parameters: objectSchema({
+      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload.' },
+    }),
+    output: textOutput((value) => value),
+    async execute(args, exec) {
+      const jobId = String(args.jobId)
+      await authorizeTransfer(exec, jobId, 'sftp_transfer_status')
+      const { structured } = await callNyaTermStrict('sftp_transfer_status', { jobId })
+      const status = structured?.status ?? 'unknown'
+      const bytes = typeof structured?.bytesTransferred === 'number' ? formatBytes(structured.bytesTransferred) : '?'
+      const total = typeof structured?.totalBytes === 'number' ? formatBytes(structured.totalBytes) : '?'
+      const error = structured?.errorCode === undefined || structured?.errorCode === null ? '' : `, errorCode=${structured.errorCode}`
+      const finished = status === 'completed' || status === 'failed' || status === 'cancelled'
+      return `transfer ${jobId}: status=${status} ${bytes}/${total}${error}${finished ? '' : '; not finished yet — poll again'}`
+    },
+  })
+
+  /** nt_fs_transfer_cancel — request cancellation of an upload. */
+  register({
+    name: 'nt_fs_transfer_cancel',
+    description: 'Request cancellation of an upload started by nt_fs_upload. Poll nt_fs_transfer_status until a final status is returned. A partial destination may remain; cancellation does not remove or restore remote files. Write operation.',
+    parameters: objectSchema({
+      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload.' },
+    }),
+    output: textOutput((value) => value),
+    async execute(args, exec) {
+      const jobId = String(args.jobId)
+      await authorizeTransfer(exec, jobId, 'sftp_transfer_cancel')
+      const { structured } = await callNyaTermStrict('sftp_transfer_cancel', { jobId })
+      return `Cancellation requested for transfer ${jobId}: status=${structured?.status ?? 'unknown'}. Poll nt_fs_transfer_status until a final status; a partial remote file may remain.`
+    },
+  })
+
   /** nt_status — diagnose the bridge, the discovery document, and the scope. */
   register({
     name: 'nt_status',
@@ -2197,6 +2356,10 @@ export function apply(ctx, rawConfig) {
         lines.push('execution mode: not reported by MCP — NyaTerm\'s public MCP execution setting decides whether commands use the PTY (automatic/inline) or SSH exec (background)')
         lines.push(`job execution: ${cfg.jobMode} (${cfg.jobMode === 'pty' ? 'connection jobs run in that connection\'s tab — visible and eligible for session recording' : 'connection jobs run on the isolated ssh_exec channel — no tab, not recordable'}); nt_job_start mode= overrides per call`)
         lines.push(`unrecorded jobs: ${cfg.allowUnrecordedJobs ? 'allowed (mode="channel" is available)' : 'blocked (mode="channel" is refused; only recorded tab runs)'}`)
+        lines.push(`uploads: enabled (local source ${cfg.allowUploadOutsideWorkspace ? 'may be any absolute path' : 'must stay inside the session workspace'})`)
+        const exposed = new Set([...BRIDGE_TOOLS_EXPOSED])
+        const unexposed = tools.map((tool) => tool.name).filter((name) => !exposed.has(name))
+        if (unexposed.length > 0) lines.push(`bridge tools not exposed by this plugin: ${unexposed.join(', ')}`)
         lines.push(`tools: ${tools.map((tool) => tool.name).join(', ')}`)
         const names = new Set(tools.map((tool) => tool.name))
         const required = ['connection_list', 'get_environment', 'session_open', 'session_get', 'terminal_execute', 'terminal_recent_output']
@@ -2227,7 +2390,8 @@ export function apply(ctx, rawConfig) {
   /** nt_* tools that change the remote side; the guard can deny these on its own. */
   const NT_WRITE_TOOLS = new Set([
     'nt_exec', 'nt_job_start', 'nt_job_stop',
-    'nt_fs_write', 'nt_fs_mkdir', 'nt_fs_rename', 'nt_fs_delete', 'nt_fs_chmod',
+    'nt_fs_write', 'nt_fs_upload', 'nt_fs_transfer_cancel',
+    'nt_fs_mkdir', 'nt_fs_rename', 'nt_fs_delete', 'nt_fs_chmod',
   ])
 
   ctx.tools.guard((exec) => {

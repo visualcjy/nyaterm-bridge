@@ -25,6 +25,12 @@
         # visible tab and is eligible for recording. Keep true (default) only if
         # unattended, explicitly unrecorded jobs are acceptable.
         # allowUnrecordedJobs: false
+        #
+        # Uploads (NyaTerm 2.1.0+) are enabled by default, but the local source
+        # must stay inside the calling session's workspace (symlinks resolved).
+        # Set true to allow any absolute local path: the model can then read any
+        # host file the user can read and send it to an allowlisted remote host.
+        # allowUploadOutsideWorkspace: false
         # GLOBAL settings + allowlist location. It governs every workspace this
         # Harness serves, so it deliberately lives outside any one workspace (and
         # outside the process working directory, which changes between launches).

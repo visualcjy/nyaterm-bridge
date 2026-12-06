@@ -72,6 +72,9 @@ NyaTerm 自带 `nyaterm-mcp` 桥接。若用通用的 `@deepseek-ai/dsh-mcp-clie
 | `nt_fs_mkdir` / `nt_fs_rename` | 建目录 / 改名或移动 | 写入 |
 | `nt_fs_delete` | 删除文件或目录（**必须 `confirm=true`**） | 写入 |
 | `nt_fs_chmod` | 改权限 | 写入 |
+| `nt_fs_upload` | 把 NyaTerm 主机上的一个本地文件**后台上传**到远端；默认本地源必须在当前会话工作区内，`allowUploadOutsideWorkspace` 可放开任意绝对路径；支持 `overwrite`、`idempotencyKey` | 写入 |
+| `nt_fs_transfer_status` | 上传进度/最终状态（`completed` 才算完成，字节数不是完成证据） | 只读 |
+| `nt_fs_transfer_cancel` | 取消上传（可能残留部分远端文件） | 写入 |
 
 **大结果分页**
 
@@ -233,10 +236,19 @@ allowlist 的读写操作一律走**工具体内已 await 的校验**做主判�
 - **中断内联终端里的任务**：`nt_job_stop` 会对 `inline_pty` 任务发中断，NyaTerm 可能把该终端标记为需要恢复（`recovery_required`），需要你在 NyaTerm 的标签页菜单里确认恢复后才能继续在那个会话执行。
 - **SFTP 需要目标支持 SFTP**（SSH/SFTP 连接）。本地终端、串口连接用 `connectionId` 会被拒绝，请改用 `sessionId` 或换 SSH 连接；NyaTerm 侧也可能回 `permission_denied`。
 - **组规则只能由工具主体校验**，守卫只认显式 connectionId。也就是说 `nt_open` 的越权拦截以主体为准。
-- **`jobId` / `outputId` 只在本次插件进程内有效**：插件重启后不再认领旧 id（无法再向 allowlist 证明它属于哪个连接），需要重新 `nt_job_start`。
+- **上传会读取 NyaTerm 主机上的本地文件**：默认只允许当前会话工作区内的常规文件（解析符号链接后判断），配置 `allowUploadOutsideWorkspace: true` 才允许任意绝对路径；开启后请确认你接受“模型可读取本机任意可读文件并发送到允许的远端主机”。上传是后台上传，失败/取消可能留下部分远端文件，部署类场景建议先传临时文件名再改名。
+- **`jobId` / `outputId` / 上传 `jobId` 只在本次插件进程内有效**：插件重启后不再认领旧 id（无法再向 allowlist 证明它属于哪个连接），需要重新 `nt_job_start`。
 - NyaTerm 重启后端口和 token 会变，插件会重新读发现文档并重连（同一路径下自动完成）。
 
 ## 更新记录
+
+### 0.5.0
+
+- 适配 NyaTerm MCP 2.1.0 新增的三个工具：
+  - `nt_fs_upload`：NyaTerm 主机本地文件 → 远端文件的后台上传（`overwrite`、`idempotencyKey`、`jobId`）。
+  - `nt_fs_transfer_status` / `nt_fs_transfer_cancel`：上传进度与取消，按插件签发的 `jobId` 校验归属。
+  - 默认只允许上传**当前会话工作区内**的本地文件；新增配置 `allowUploadOutsideWorkspace`（默认 `false`）放开任意绝对路径。
+- 上传按目标连接走 allowlist；`nt_status` 增加 `uploads:` 行，并列出桥接有、但插件未暴露的工具（当前无）。
 
 ### 0.4.0
 
