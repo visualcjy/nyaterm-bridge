@@ -73,8 +73,10 @@ NyaTerm 自带 `nyaterm-mcp` 桥接。若用通用的 `@deepseek-ai/dsh-mcp-clie
 | `nt_fs_delete` | 删除文件或目录（**必须 `confirm=true`**） | 写入 |
 | `nt_fs_chmod` | 改权限 | 写入 |
 | `nt_fs_upload` | 把 NyaTerm 主机上的一个本地文件**后台上传**到远端；默认本地源必须在当前会话工作区内，`allowUploadOutsideWorkspace` 可放开任意绝对路径；支持 `overwrite`、`idempotencyKey` | 写入 |
-| `nt_fs_transfer_status` | 上传进度/最终状态（`completed` 才算完成，字节数不是完成证据） | 只读 |
-| `nt_fs_transfer_cancel` | 取消上传（可能残留部分远端文件） | 写入 |
+| `nt_fs_download` | 把远端一个普通文件**后台下载**到 NyaTerm 主机上的本地文件；默认本地目标必须在当前会话工作区内，`allowDownloadOutsideWorkspace` 可放开任意绝对路径；`overwrite` 默认 false，成功才替换目标 | 写入 |
+| `nt_fs_read_image` | 读取远端 PNG/JPEG/WebP 图片并作为**内联图片**返回（≤1 MiB、≤16 MP）；需要模型支持图片输入 | 只读 |
+| `nt_fs_transfer_status` | 上传/下载进度与最终状态（`completed` 才算完成，字节数不是完成证据） | 只读 |
+| `nt_fs_transfer_cancel` | 取消上传或下载（上传可能残留部分远端文件；下载失败/取消保留原目标） | 写入 |
 
 **大结果分页**
 
@@ -237,10 +239,21 @@ allowlist 的读写操作一律走**工具体内已 await 的校验**做主判�
 - **SFTP 需要目标支持 SFTP**（SSH/SFTP 连接）。本地终端、串口连接用 `connectionId` 会被拒绝，请改用 `sessionId` 或换 SSH 连接；NyaTerm 侧也可能回 `permission_denied`。
 - **组规则只能由工具主体校验**，守卫只认显式 connectionId。也就是说 `nt_open` 的越权拦截以主体为准。
 - **上传会读取 NyaTerm 主机上的本地文件**：默认只允许当前会话工作区内的常规文件（解析符号链接后判断），配置 `allowUploadOutsideWorkspace: true` 才允许任意绝对路径；开启后请确认你接受“模型可读取本机任意可读文件并发送到允许的远端主机”。上传是后台上传，失败/取消可能留下部分远端文件，部署类场景建议先传临时文件名再改名。
+- **下载会写 NyaTerm 主机上的本地文件**：默认只允许当前会话工作区内（解析父目录/已存在文件的符号链接），配置 `allowDownloadOutsideWorkspace: true` 才允许任意绝对路径；已有文件默认拒绝覆盖，只有完整成功才替换目标。
+- **图片读取**需要 DSH 的 attachments 服务和当前模型声明支持图片输入（与内置 `read_image` 相同的门槛）；NyaTerm 需要 2.1.2+，下载需要 2.1.1+。
 - **`jobId` / `outputId` / 上传 `jobId` 只在本次插件进程内有效**：插件重启后不再认领旧 id（无法再向 allowlist 证明它属于哪个连接），需要重新 `nt_job_start`。
 - NyaTerm 重启后端口和 token 会变，插件会重新读发现文档并重连（同一路径下自动完成）。
 
 ## 更新记录
+
+### 0.6.0
+
+- 适配 NyaTerm 2.1.6（2.1.1–2.1.6 的 MCP 变更）：
+  - 新增 `nt_fs_download`：远端文件 → NyaTerm 主机本地文件的后台下载（`overwrite` 默认 false、`idempotencyKey`、`jobId`）；默认本地目标限制在当前会话工作区内，新增配置 `allowDownloadOutsideWorkspace`（默认 `false`）放开任意绝对路径。
+  - 新增 `nt_fs_read_image`：远端 PNG/JPEG/WebP 作为 DSH 内联图片返回；需要 attachments 服务与支持图片输入的模型路由（与内置 `read_image` 相同）。
+  - `NyaTermMcpClient.callTool` 保留原始 content parts（含 `type:"image"`），不再只取 text。
+  - `nt_fs_transfer_status` / `nt_fs_transfer_cancel` 同时适用于上传和下载；`nt_status` 增加 `downloads:` 行。
+- 2.1.1 的 MCP 上传取消卡死修复（issue #1477）在 2.1.6 上已验证生效。
 
 ### 0.5.0
 

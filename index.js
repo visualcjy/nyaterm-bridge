@@ -33,7 +33,7 @@
  */
 
 import {
-  accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync,
 } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -364,7 +364,7 @@ class NyaTermMcpClient {
       this.#request('initialize', {
         protocolVersion: '2026-07-28',
         capabilities: {},
-        clientInfo: { name: 'nyaterm-bridge', version: '0.5.0' },
+        clientInfo: { name: 'nyaterm-bridge', version: '0.6.0' },
       }).then((result) => {
         this.#server = result?.serverInfo
         // The initialized notification is fire-and-forget by protocol design.
@@ -461,10 +461,14 @@ class NyaTermMcpClient {
   async callTool(name, args) {
     await this.#ensureReady()
     const result = await this.#request('tools/call', { name, arguments: args ?? {} })
-    const text = Array.isArray(result?.content)
-      ? result.content.filter((part) => part?.type === 'text').map((part) => String(part.text ?? '')).join('\n')
-      : ''
-    return { structured: result?.structuredContent, text, isError: result?.isError === true }
+    const content = Array.isArray(result?.content) ? result.content : []
+    const text = content
+      .filter((part) => part?.type === 'text')
+      .map((part) => String(part.text ?? ''))
+      .join('\n')
+    // Keep the raw content parts too: sftp_read_image returns an image part and
+    // no structuredContent, which the text-only view would drop.
+    return { structured: result?.structuredContent, text, content, isError: result?.isError === true }
   }
 
   /** Terminate the bridge process and reject anything still in flight. */
@@ -934,6 +938,49 @@ function textOutput(render) {
   return { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: render(value) }] }
 }
 
+/**
+ * Output contract for a tool that returns one remote image.
+ *
+ * The value carries a DSH attachment reference produced by `attachments.saveImage`;
+ * the render emits the model-facing text beside an image content block, the same
+ * shape the built-in read_image tool uses.
+ */
+function imageOutput() {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string' },
+        image: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            attachmentId: { type: 'string' },
+            mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
+            bytes: { type: 'integer' },
+            width: { type: 'integer' },
+            height: { type: 'integer' },
+            name: { type: 'string' },
+            originalDimensions: {
+              type: 'object',
+              additionalProperties: false,
+              properties: { width: { type: 'integer' }, height: { type: 'integer' } },
+              required: ['width', 'height'],
+            },
+          },
+          required: ['attachmentId', 'mediaType', 'bytes', 'width', 'height'],
+        },
+      },
+      required: ['path', 'image'],
+    },
+    render: (_args, value) => [
+      { type: 'text', text: `Remote image ${value.path} (${value.image.mediaType}, ${value.image.width}x${value.image.height} px, ${value.image.bytes} bytes).` },
+      { type: 'image', attachment: value.image },
+    ],
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Plugin
 // ---------------------------------------------------------------------------
@@ -973,6 +1020,10 @@ function normalizeConfig(raw) {
     // that the model may read any local file the user can read and upload it to
     // an allowlisted remote host.
     allowUploadOutsideWorkspace: bool(source.allowUploadOutsideWorkspace, false),
+    // Downloads write to a local file on the NyaTerm host. By default the
+    // destination must stay inside the calling session's workspace; set true
+    // only when writing any absolute local path is intended.
+    allowDownloadOutsideWorkspace: bool(source.allowDownloadOutsideWorkspace, false),
     allowOtherTools: bool(source.allowOtherTools, true),
     defaultObserveOnly: bool(source.defaultObserveOnly, false),
     observeTools: Array.isArray(source.observeTools) ? source.observeTools.filter((n) => typeof n === 'string') : [],
@@ -985,7 +1036,7 @@ const BRIDGE_TOOLS_EXPOSED = new Set([
   'get_environment', 'connection_list', 'session_open', 'session_get',
   'terminal_execute', 'terminal_start', 'terminal_poll', 'terminal_stop', 'terminal_recent_output',
   'sftp_home', 'sftp_list', 'sftp_stat', 'sftp_read_text', 'sftp_write_text',
-  'sftp_upload', 'sftp_transfer_status', 'sftp_transfer_cancel',
+  'sftp_read_image', 'sftp_upload', 'sftp_download', 'sftp_transfer_status', 'sftp_transfer_cancel',
   'sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_chmod',
   'tool_output_read',
 ])
@@ -1255,7 +1306,7 @@ export function apply(ctx, rawConfig) {
    */
   const WRITE_OPERATIONS = new Set([
     'terminal_execute', 'terminal_start', 'terminal_stop',
-    'sftp_write', 'sftp_upload', 'sftp_transfer_cancel',
+    'sftp_write', 'sftp_upload', 'sftp_download', 'sftp_transfer_cancel',
     'sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_chmod',
   ])
   const operationWeight = (operation) => (WRITE_OPERATIONS.has(operation) ? 'write' : 'observe')
@@ -1504,7 +1555,7 @@ export function apply(ctx, rawConfig) {
     const record = transferState.get(String(jobId))
     if (!cfg.enforceAllowlist) return record
     if (record === undefined) {
-      throw new Error(`NyaTerm ${operation} is denied: transfer "${jobId}" was not started by this plugin session, so the connection behind it cannot be checked against the allowlist. Start it with nt_fs_upload (transfer state is not persisted across plugin restarts).`)
+      throw new Error(`NyaTerm ${operation} is denied: transfer "${jobId}" was not started by this plugin session, so the connection behind it cannot be checked against the allowlist. Start it with nt_fs_upload or nt_fs_download (transfer state is not persisted across plugin restarts).`)
     }
     const { byId } = await fetchConnections()
     const connection = record.connectionId === undefined ? undefined : byId.get(String(record.connectionId))
@@ -1595,6 +1646,95 @@ export function apply(ctx, rawConfig) {
       throw new Error(`localPath "${localPath}" is outside the session workspace "${workspace}", so the upload was refused. Set allowUploadOutsideWorkspace only if uploading arbitrary local files is intended.`)
     }
     return { file: real, size: stat.size }
+  }
+
+  /**
+   * Resolve and validate the local destination of an SFTP download.
+   *
+   * Downloads write to a file on the NyaTerm host. By default the destination
+   * must stay inside the calling session's workspace (the parent directory and
+   * an existing file are resolved through symlinks); allowDownloadOutsideWorkspace
+   * is the explicit opt-out for arbitrary absolute paths.
+   */
+  const resolveDownloadTarget = (exec, localPath) => {
+    if (typeof localPath !== 'string' || localPath.length === 0) {
+      throw new Error('localPath must be a non-empty absolute path on the NyaTerm host.')
+    }
+    if (!path.isAbsolute(localPath)) {
+      throw new Error(`localPath "${localPath}" must be absolute: NyaTerm writes it on the host, not relative to the remote directory.`)
+    }
+    const base = path.basename(localPath)
+    if (base.length === 0 || base === '.' || base === '..') {
+      throw new Error(`localPath "${localPath}" must name a file, not a directory.`)
+    }
+    const parent = path.dirname(localPath)
+    let realParent
+    try {
+      realParent = realpathSync(parent)
+    } catch {
+      throw new Error(`The parent directory of localPath "${localPath}" does not exist on the NyaTerm host.`)
+    }
+    if (!statSync(realParent).isDirectory()) {
+      throw new Error(`The parent of localPath "${localPath}" is not a directory.`)
+    }
+    const candidate = path.join(realParent, base)
+    let real = candidate
+    if (existsSync(candidate)) {
+      try {
+        real = realpathSync(candidate)
+      } catch {
+        throw new Error(`localPath "${localPath}" is an unreadable or dangling symlink.`)
+      }
+      if (statSync(real).isDirectory()) {
+        throw new Error(`localPath "${localPath}" is a directory; a download needs a filename.`)
+      }
+    } else {
+      let link
+      try {
+        link = lstatSync(candidate)
+      } catch {
+        link = undefined
+      }
+      if (link !== undefined && link.isSymbolicLink()) {
+        throw new Error(`localPath "${localPath}" is a dangling symlink; refusing to write through it.`)
+      }
+    }
+    if (!cfg.allowDownloadOutsideWorkspace) {
+      const workspace = sessionCwd(exec)
+      if (workspace === undefined) {
+        throw new Error('This session has no working directory, so the plugin cannot prove that localPath stays inside the workspace. Set allowDownloadOutsideWorkspace if writing outside it is intended.')
+      }
+      let root
+      try {
+        root = realpathSync(workspace)
+      } catch {
+        throw new Error(`The workspace directory "${workspace}" is not readable on the NyaTerm host.`)
+      }
+      const relative = path.relative(root, real)
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new Error(`localPath "${localPath}" is outside the session workspace "${workspace}", so the download was refused. Set allowDownloadOutsideWorkspace only if writing arbitrary local files is intended.`)
+      }
+    }
+    return real
+  }
+
+  /**
+   * Gate image results on the calling model route, as the built-in read_image
+   * tool does: a route without image input would otherwise fail after the image
+   * has already been fetched and stored.
+   */
+  const assertImageCapableRoute = async (exec, displayPath) => {
+    const llm = ctx.get?.('llm')
+    const routed = exec?.agent?.session?.requestHeader?.()?.config
+    const provider = routed?.provider ?? exec?.agent?.options?.provider
+    const model = routed?.model ?? exec?.agent?.options?.model
+    if (provider === undefined || model === undefined || llm === undefined) {
+      throw new Error(`cannot read "${displayPath}" as an image: the current model route could not be resolved`)
+    }
+    const active = await llm.resolveModelInfo(provider, model, exec?.signal)
+    if (active?.inputModalities === undefined || !active.inputModalities.includes('image')) {
+      throw new Error(`cannot read "${displayPath}" as an image: model "${model}" does not declare image input; switch to an image-capable model to read images`)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2263,12 +2403,12 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  /** nt_fs_transfer_status — progress of an upload this plugin started. */
+  /** nt_fs_transfer_status — progress of an upload or download this plugin started. */
   register({
     name: 'nt_fs_transfer_status',
-    description: 'Read progress and final status of an upload started by nt_fs_upload. Completed means the transfer finished; bytesTransferred alone is not completion evidence. Read-only.',
+    description: 'Read progress and final status of an upload or download started by nt_fs_upload or nt_fs_download. Completed means the transfer finished; bytesTransferred alone is not completion evidence. Read-only.',
     parameters: objectSchema({
-      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload.' },
+      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload or nt_fs_download.' },
     }),
     output: textOutput((value) => value),
     async execute(args, exec) {
@@ -2284,12 +2424,12 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  /** nt_fs_transfer_cancel — request cancellation of an upload. */
+  /** nt_fs_transfer_cancel — request cancellation of an upload or download. */
   register({
     name: 'nt_fs_transfer_cancel',
-    description: 'Request cancellation of an upload started by nt_fs_upload. Poll nt_fs_transfer_status until a final status is returned. A partial destination may remain; cancellation does not remove or restore remote files. Write operation.',
+    description: 'Request cancellation of an upload or download started by nt_fs_upload or nt_fs_download. Poll nt_fs_transfer_status until a final status is returned. For an upload a partial remote file may remain; for a download failure or cancellation preserves the existing local destination. Write operation.',
     parameters: objectSchema({
-      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload.' },
+      jobId: { type: 'string', required: true, description: 'jobId returned by nt_fs_upload or nt_fs_download.' },
     }),
     output: textOutput((value) => value),
     async execute(args, exec) {
@@ -2297,6 +2437,72 @@ export function apply(ctx, rawConfig) {
       await authorizeTransfer(exec, jobId, 'sftp_transfer_cancel')
       const { structured } = await callNyaTermStrict('sftp_transfer_cancel', { jobId })
       return `Cancellation requested for transfer ${jobId}: status=${structured?.status ?? 'unknown'}. Poll nt_fs_transfer_status until a final status; a partial remote file may remain.`
+    },
+  })
+
+  /** nt_fs_download — download one remote file to a local file on the NyaTerm host. */
+  register({
+    name: 'nt_fs_download',
+    description: 'Download one remote regular file to a local filename on the NyaTerm host over SFTP as a background transfer. remotePath is an absolute remote filename; localPath is an absolute destination filename on the NyaTerm host (its parent must exist) and, by default, must stay inside the calling session\'s workspace (the operator can lift that with allowDownloadOutsideWorkspace). Existing files are refused unless overwrite=true; only a complete successful download replaces the destination, while failure or cancellation preserves it. Returns a jobId: poll it with nt_fs_transfer_status, cancel with nt_fs_transfer_cancel. The file is written on the NyaTerm host, not on this agent\'s machine.',
+    parameters: objectSchema({
+      remotePath: { type: 'string', required: true, description: 'Absolute remote source filename. Only regular-file contents can be downloaded.' },
+      localPath: { type: 'string', required: true, description: 'Absolute destination filename on the machine running NyaTerm. Must be inside the session workspace unless allowDownloadOutsideWorkspace is enabled.' },
+      overwrite: { type: 'boolean', description: 'Allow replacing an existing local regular file. Defaults to false.' },
+      idempotencyKey: { type: 'string', description: 'Reuse on retries to retrieve the same transfer without downloading again.' },
+      sessionId: { type: 'string', description: 'Open NyaTerm session id. Pass this or connectionId.' },
+      connectionId: { type: 'string', description: 'Saved SSH connection id. Pass this or sessionId.' },
+    }),
+    output: textOutput((value) => value),
+    async execute(args, exec) {
+      const { targetArgs, connection } = await resolveFileTarget(exec, args, 'sftp_download')
+      const localPath = resolveDownloadTarget(exec, args.localPath)
+      const { structured } = await callNyaTermStrict('sftp_download', {
+        remotePath: String(args.remotePath),
+        localPath,
+        ...(args.overwrite === undefined ? {} : { overwrite: args.overwrite }),
+        ...(args.idempotencyKey === undefined ? {} : { idempotencyKey: args.idempotencyKey }),
+        ...targetArgs,
+      })
+      const jobId = structured?.jobId
+      if (typeof jobId !== 'string' || jobId.length === 0) {
+        throw new Error(`NyaTerm sftp_download returned no jobId (raw: ${JSON.stringify(structured)?.slice(0, 300) ?? '(none)'}).`)
+      }
+      rememberTransfer(jobId, { connectionId: connection?.id === undefined ? undefined : String(connection.id) })
+      return `Download started: jobId=${jobId} status=${structured?.status ?? 'queued'} -> ${localPath}.
+Poll with nt_fs_transfer_status jobId=${jobId}; cancel with nt_fs_transfer_cancel. Only a complete successful download replaces the destination; failure or cancellation preserves it.`
+    },
+  })
+
+  /** nt_fs_read_image — read one remote image and return it inline. */
+  register({
+    name: 'nt_fs_read_image',
+    description: 'Read a remote static PNG, JPEG or WebP image over SFTP and return it inline as an image (up to 1 MiB and 16 megapixels). Use this instead of nt_fs_read when the remote file is an image; the result is an attachment reference plus the image itself. Read-only.',
+    parameters: objectSchema({
+      path: { type: 'string', required: true, description: 'Absolute remote image path.' },
+      sessionId: { type: 'string', description: 'Open NyaTerm session id. Pass this or connectionId.' },
+      connectionId: { type: 'string', description: 'Saved SSH connection id. Pass this or sessionId.' },
+    }),
+    output: imageOutput(),
+    async execute(args, exec) {
+      const { targetArgs } = await resolveFileTarget(exec, args, 'sftp_read_image')
+      const displayPath = String(args.path)
+      await assertImageCapableRoute(exec, displayPath)
+      const attachments = ctx.get?.('attachments')
+      if (attachments === undefined) {
+        throw new Error(`cannot read "${displayPath}" as an image: no attachment service is mounted in this DSH profile`)
+      }
+      const result = await callNyaTermStrict('sftp_read_image', { path: displayPath, ...targetArgs })
+      const part = (Array.isArray(result.content) ? result.content : []).find((p) => p?.type === 'image' && typeof p.data === 'string')
+      if (part === undefined) {
+        throw new Error(`NyaTerm sftp_read_image returned no image content${result.text ? `: ${result.text.slice(0, 300)}` : ''}.`)
+      }
+      const mediaType = String(part.mimeType ?? '')
+      if (!attachments.imageLimits.mediaTypes.includes(mediaType)) {
+        throw new Error(`cannot read "${displayPath}": ${mediaType || 'unknown'} images are not accepted by this deployment`)
+      }
+      const data = Buffer.from(part.data, 'base64')
+      const image = await attachments.saveImage({ data, mediaType, name: path.basename(displayPath) })
+      return { path: displayPath, image }
     },
   })
 
@@ -2357,6 +2563,7 @@ export function apply(ctx, rawConfig) {
         lines.push(`job execution: ${cfg.jobMode} (${cfg.jobMode === 'pty' ? 'connection jobs run in that connection\'s tab — visible and eligible for session recording' : 'connection jobs run on the isolated ssh_exec channel — no tab, not recordable'}); nt_job_start mode= overrides per call`)
         lines.push(`unrecorded jobs: ${cfg.allowUnrecordedJobs ? 'allowed (mode="channel" is available)' : 'blocked (mode="channel" is refused; only recorded tab runs)'}`)
         lines.push(`uploads: enabled (local source ${cfg.allowUploadOutsideWorkspace ? 'may be any absolute path' : 'must stay inside the session workspace'})`)
+        lines.push(`downloads: enabled (local destination ${cfg.allowDownloadOutsideWorkspace ? 'may be any absolute path' : 'must stay inside the session workspace'})`)
         const exposed = new Set([...BRIDGE_TOOLS_EXPOSED])
         const unexposed = tools.map((tool) => tool.name).filter((name) => !exposed.has(name))
         if (unexposed.length > 0) lines.push(`bridge tools not exposed by this plugin: ${unexposed.join(', ')}`)
@@ -2390,7 +2597,7 @@ export function apply(ctx, rawConfig) {
   /** nt_* tools that change the remote side; the guard can deny these on its own. */
   const NT_WRITE_TOOLS = new Set([
     'nt_exec', 'nt_job_start', 'nt_job_stop',
-    'nt_fs_write', 'nt_fs_upload', 'nt_fs_transfer_cancel',
+    'nt_fs_write', 'nt_fs_upload', 'nt_fs_download', 'nt_fs_transfer_cancel',
     'nt_fs_mkdir', 'nt_fs_rename', 'nt_fs_delete', 'nt_fs_chmod',
   ])
 
